@@ -1842,14 +1842,18 @@ def _dihedral_values(xyz, idx):
     arg2 = np.sum(cross1*cross2, axis=1)
     return np.arctan2(arg1, arg2)
 
-def _distance_derivatives(xyz, idx, rows, out):
+def _distance_derivatives(xyz, idx):
+    """ Derivative blocks: atoms (k, 2) = (a, b) and values (k, 2, 3). """
     d = xyz[idx[:, 0]] - xyz[idx[:, 1]]
     u = d / _vnorm(d)[:, None]
-    out[rows, idx[:, 0], :] = u
-    out[rows, idx[:, 1], :] = -u
+    return idx, np.stack([u, -u], axis=1)
 
-def _angle_derivatives(xyz, idx, rows, out):
-    """ Returns the positions (into rows/idx) of parallel cases that need the object method. """
+def _angle_derivatives(xyz, idx):
+    """
+    Derivative blocks: atoms (k, 3) = (a, c, b) and values (k, 3, 3), plus the
+    positions of collinear cases, whose values are not valid and must come from
+    Angle.derivative().
+    """
     m, o, n = idx[:, 0], idx[:, 1], idx[:, 2]
     u_prime = xyz[m] - xyz[o]
     v_prime = xyz[n] - xyz[o]
@@ -1863,14 +1867,10 @@ def _angle_derivatives(xyz, idx, rows, out):
         w = w_prime / _vnorm(w_prime)[:, None]
         term1 = _vcross(u, w) / u_norm[:, None]
         term2 = _vcross(w, v) / v_norm[:, None]
-    ok = ~parallel
-    out[rows[ok], m[ok], :] = term1[ok]
-    out[rows[ok], n[ok], :] = term2[ok]
-    out[rows[ok], o[ok], :] = -(term1[ok] + term2[ok])
-    return np.where(parallel)[0]
+    return np.stack([m, n, o], axis=1), np.stack([term1, term2, -(term1 + term2)], axis=1), np.where(parallel)[0]
 
-def _dihedral_derivatives(xyz, idx, rows, out):
-    """ Shared by Dihedral and OutOfPlane, whose derivative() methods are identical. """
+def _dihedral_derivatives(xyz, idx):
+    """ Derivative blocks for Dihedral and OutOfPlane (identical methods): atoms (k, 4), values (k, 4, 3). """
     m, o, p, n = idx[:, 0], idx[:, 1], idx[:, 2], idx[:, 3]
     u_prime = xyz[m] - xyz[o]
     w_prime = xyz[p] - xyz[o]
@@ -1899,10 +1899,8 @@ def _dihedral_derivatives(xyz, idx, rows, out):
     term3[small_u] = 0.0
     term2[small_v] = 0.0
     term4[small_v] = 0.0
-    out[rows, m, :] = term1
-    out[rows, n, :] = -term2
-    out[rows, o, :] = -term1 + term3 - term4
-    out[rows, p, :] = term2 - term3 + term4
+    return (np.stack([m, n, o, p], axis=1),
+            np.stack([term1, -term2, -term1 + term3 - term4, term2 - term3 + term4], axis=1))
 
 def _wrap_periodic(diff):
     """ Same 2*pi correction as PrimitiveCoordinate.calcDiff for periodic coordinates. """
@@ -1944,6 +1942,28 @@ class _PrimitivePlan(object):
         for (rows, idx), func in ((self.dist, _distance_values), (self.ang, _angle_values), (self.dih, _dihedral_values)):
             if len(rows):
                 out[rows] = func(xyz, idx)
+
+    def derivative_blocks(self, xyz, Internals, xyz_orig):
+        """
+        Yield (rows, atoms, values) blocks of the primitive derivatives:
+        rows (k,), atoms (k, j), values (k, j, 3). Collinear angles are recomputed
+        by Angle.derivative(); other primitive types are not included.
+        """
+        rows, idx = self.dist
+        if len(rows):
+            atoms, vals = _distance_derivatives(xyz, idx)
+            yield rows, atoms, vals
+        rows, idx = self.ang
+        if len(rows):
+            atoms, vals, parallel = _angle_derivatives(xyz, idx)
+            for k in parallel:
+                dense = Internals[rows[k]].derivative(xyz_orig).reshape(-1, 3)
+                vals[k] = dense[atoms[k]]
+            yield rows, atoms, vals
+        rows, idx = self.dih
+        if len(rows):
+            atoms, vals = _dihedral_derivatives(xyz, idx)
+            yield rows, atoms, vals
 
     def diffs(self, xyz1, xyz2, out):
         if len(self.dist[0]):
@@ -2169,6 +2189,40 @@ class InternalCoordinates(object):
             large = np.abs(S) > 1e-6
             Sinv[large] = 1.0 / S[large]
             Inv = np.dot(V * Sinv, V.T)
+        self.stored_Ginverse[xhash] = Inv
+        self.trimCache()
+        if len(self.stored_Ginverse) > 10000 and not CacheWarning:
+            logger.warning("\x1b[91mWarning: more than 10000 G-inverses stored, memory leaks likely\x1b[0m\n")
+            CacheWarning = True
+        return Inv
+
+    def GInverse_CHOL(self, xyz):
+        """
+        Inverse of the G matrix by Cholesky factorization (LAPACK potrf/potri).
+
+        This equals the pseudo-inverse of GInverse_SVD whenever every eigenvalue of
+        G exceeds that method's 1e-6 cutoff. For symmetric G every eigenvalue is at
+        least 1/||G^-1||_1, so the result is accepted only if that bound clears the
+        cutoff; otherwise (or if G is not positive definite) GInverse_EIGH is used.
+        """
+        from scipy.linalg import lapack
+        xyz = xyz.reshape(-1,3)
+        global CacheWarning
+        xhash = hash(xyz.tobytes())
+        if xhash in self.stored_Ginverse:
+            return self.stored_Ginverse[xhash]
+        G = self.GMatrix(xyz)
+        Inv = None
+        c, info = lapack.dpotrf(G, lower=1)
+        if info == 0:
+            inv, info = lapack.dpotri(c, lower=1)
+            if info == 0:
+                # potrf(clean=1) zeroed the strict upper triangle and potri leaves it alone
+                inv = inv + np.tril(inv, -1).T
+                if np.all(np.isfinite(inv)) and 1.0 / np.max(np.sum(np.abs(inv), axis=0)) > 1e-6:
+                    Inv = inv
+        if Inv is None:
+            return self.GInverse_EIGH(xyz)
         self.stored_Ginverse[xhash] = Inv
         self.trimCache()
         if len(self.stored_Ginverse) > 10000 and not CacheWarning:
@@ -3019,19 +3073,38 @@ class PrimitiveInternalCoordinates(InternalCoordinates):
         # 2) Number of atoms
         # 3) 3
         answer = np.zeros((len(self.Internals), xyz3.shape[0], 3))
-        rows, idx = plan.dist
-        if len(rows):
-            _distance_derivatives(xyz3, idx, rows, answer)
-        rows, idx = plan.ang
-        if len(rows):
-            for k in _angle_derivatives(xyz3, idx, rows, answer):
-                answer[rows[k]] = self.Internals[rows[k]].derivative(xyz)
-        rows, idx = plan.dih
-        if len(rows):
-            _dihedral_derivatives(xyz3, idx, rows, answer)
+        for rows, atoms, vals in plan.derivative_blocks(xyz3, self.Internals, xyz):
+            answer[rows[:, None], atoms] = vals
         for i in plan.other:
             answer[i] = self.Internals[i].derivative(xyz)
         return answer
+
+    def wilsonB_sparse(self, xyz):
+        """
+        Wilson B-matrix of the primitives as a scipy.sparse CSR matrix of shape
+        (number of primitives, 3 * number of atoms), equal to wilsonB(xyz). Most
+        primitives involve two to four atoms, so the matrix is very sparse.
+        """
+        import scipy.sparse
+        self.calculate(xyz)
+        plan = self._plan()
+        xyz3 = xyz.reshape(-1, 3)
+        nrow, ncol = len(self.Internals), 3 * xyz3.shape[0]
+        R, C, V = [], [], []
+        for rows, atoms, vals in plan.derivative_blocks(xyz3, self.Internals, xyz):
+            j = atoms.shape[1]
+            R.append(np.repeat(rows, 3 * j))
+            C.append((3 * atoms[:, :, None] + np.arange(3)).ravel())
+            V.append(vals.ravel())
+        for i in plan.other:
+            dense = np.asarray(self.Internals[i].derivative(xyz)).ravel()
+            nz = np.flatnonzero(dense)
+            R.append(np.full(len(nz), i))
+            C.append(nz)
+            V.append(dense[nz])
+        if R:
+            R, C, V = np.concatenate(R), np.concatenate(C), np.concatenate(V)
+        return scipy.sparse.csr_matrix((V, (R, C)), shape=(nrow, ncol))
 
     def _derivatives_loop(self, xyz):
         self.calculate(xyz)
@@ -3071,7 +3144,7 @@ class PrimitiveInternalCoordinates(InternalCoordinates):
         return np.array(answer)
     
     def GInverse(self, xyz):
-        return self.GInverse_EIGH(xyz)
+        return self.GInverse_CHOL(xyz)
 
     def add(self, dof):
         if dof not in self.Internals:
@@ -3994,6 +4067,12 @@ class DelocalizedInternalCoordinates(InternalCoordinates):
 
     def derivatives(self, coords):
         """ Obtain the change of the DLCs with respect to the Cartesian coordinates. """
+        if VECTORIZE_PRIMITIVES and type(self.Prims).derivatives is PrimitiveInternalCoordinates.derivatives:
+            # B_DLC = Vecs^T . B_prim with the sparse primitive B-matrix: same numbers as the
+            # tensordot below at a small fraction of the cost.
+            Bp = self.Prims.wilsonB_sparse(coords)
+            natoms = Bp.shape[1] // 3
+            return np.asarray((Bp.T @ self.Vecs).T).reshape(self.Vecs.shape[1], natoms, 3)
         PrimDers = self.Prims.derivatives(coords)
         # The following code does the same as "tensordot"
         # print PrimDers.shape
@@ -4012,7 +4091,7 @@ class DelocalizedInternalCoordinates(InternalCoordinates):
         return np.tensordot(self.Vecs, PrimDers, axes=(0, 0))
 
     def GInverse(self, xyz):
-        return self.GInverse_EIGH(xyz)
+        return self.GInverse_CHOL(xyz)
 
     def repr_diff(self, other):
         if hasattr(other, 'Prims'):

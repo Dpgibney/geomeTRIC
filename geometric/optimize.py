@@ -50,7 +50,7 @@ from .info import print_logo, print_citation
 from .internal import CartesianCoordinates, PrimitiveInternalCoordinates, DelocalizedInternalCoordinates
 from .ic_tools import check_internal_grad, check_internal_hess, write_displacements
 from .normal_modes import calc_cartesian_hessian, frequency_analysis
-from .step import brent_wiki, Froot, calc_drms_dmax, get_cartesian_norm, get_delta_prime, trust_step, force_positive_definite, update_hessian
+from .step import brent_wiki, Froot, calc_drms_dmax, get_cartesian_norm, get_delta_prime, trust_step, force_positive_definite, update_hessian, _symmetric_eigh_cached
 from .prepare import get_molecule_engine, parse_constraints
 from .params import OptParams, parse_optimizer_args
 from .nifty import row, col, flat, bohr2ang, ang2bohr, logger, bak, createWorkQueue, destroyWorkQueue, printcool_dictionary
@@ -419,7 +419,9 @@ class Optimizer(object):
         self.H = self.H0.copy()
 
     def SortedEigenvalues(self, H):
-        Eig = sorted(np.linalg.eigh(H)[0])
+        # Shares the eigendecomposition that the trust-radius step will reuse for this Hessian
+        eig = _symmetric_eigh_cached(self.IC, H) if self.IC is not None else None
+        Eig = sorted(eig[0] if eig is not None else np.linalg.eigh(H)[0])
         if self.params.transition and len(Eig) >= 12:
             # logger.info("Hessian Eigenvalues:  %.3e %.3e %.3e %.3e %.3e %.3e %.3e %.3e %.3e ... %.3e %.3e %.3e\n" %
             #             (Eig[0],Eig[1],Eig[2],Eig[3],Eig[4],Eig[5],Eig[6],Eig[7],Eig[8],Eig[-3],Eig[-2],Eig[-1]))
