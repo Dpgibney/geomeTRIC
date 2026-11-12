@@ -421,6 +421,25 @@ def force_positive_definite(H):
             Hs -= Hvals[i] * np.outer(Hvecs[:,i], Hvecs[:,i])
     return Hs
 
+def _symmetric_eigh_cached(IC, H):
+    """
+    Eigenvalues and eigenvectors of the symmetric matrix H, cached on the
+    internal coordinate object for the most recent H so that repeated calls
+    with the same Hessian (as in trust_step) decompose it only once.
+    Returns None if H is not symmetric, in which case the caller falls back
+    to its general code path.
+    """
+    key = (H.shape, hash(H.tobytes()))
+    cached = getattr(IC, '_trm_eigh_cache', None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    scale = max(np.max(np.abs(H)), 1.0)
+    if not np.allclose(H, H.T, rtol=0.0, atol=1e-12*scale):
+        return None
+    eig = np.linalg.eigh(H)
+    IC._trm_eigh_cache = (key, eig)
+    return eig
+
 def get_delta_prime_trm(v, X, G, H, IC, verbose=0):
     """
     Returns the Newton-Raphson step given a multiple of the diagonal
@@ -457,6 +476,22 @@ def get_delta_prime_trm(v, X, G, H, IC, verbose=0):
         GC, HC = IC.augmentGH(X, G, H) if (IC.haveConstraints() or IC.rigid) else (G, H)
     else:
         GC, HC = (G, H)
+    if IC is not None and HC is H and verbose < 2:
+        # Unconstrained case: (H + v*I)^-1 shares the eigenvectors of H, so one eigendecomposition
+        # of H serves every value of v that trust_step() tries, instead of one SVD per value.
+        eig = _symmetric_eigh_cached(IC, H)
+        if eig is not None:
+            Hvals, Hvecs = eig
+            s = Hvals + v
+            # Same cutoff as invert_svd(HT, thresh=1e-12): the singular values of H + v*I are |s|.
+            big = np.abs(s) > 1e-12
+            si = np.zeros_like(s)
+            si[big] = 1.0 / s[big]
+            dy = -np.dot(Hvecs, si * np.dot(Hvecs.T, G))
+            d_prime = -np.dot(Hvecs, si * np.dot(Hvecs.T, dy))
+            dy_prime = np.dot(dy, d_prime)/np.linalg.norm(dy)
+            sol = 0.5*multi_dot([dy, H, dy]) + np.dot(dy, G)
+            return dy, sol, dy_prime
     HT = HC + v*np.eye(len(HC))
     # The constrained degrees of freedom should not have anything added to diagonal
     for i in range(len(G), len(GC)):
