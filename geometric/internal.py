@@ -1794,6 +1794,165 @@ def convert_angstroms_degrees(prims, values):
 
 CacheWarning = False
 
+#==============================================================#
+#| Vectorized evaluation of the common stateless primitives   |#
+#==============================================================#
+# Distance, Angle, Dihedral and OutOfPlane carry no state and no weights, so
+# their values, derivatives and differences can be computed for all primitives
+# of a type at once. Each function below reproduces the per-object method of
+# the same name term by term (same formulas and thresholds); rare degenerate
+# cases (collinear vectors in Angle.derivative) are handed back to the object.
+# Set VECTORIZE_PRIMITIVES = False to use the per-object loops everywhere.
+VECTORIZE_PRIMITIVES = True
+
+def _vcross(a, b):
+    """ Row-wise cross product with the same arithmetic as cross_product(). """
+    return np.stack([a[:, 1]*b[:, 2] - a[:, 2]*b[:, 1],
+                     a[:, 2]*b[:, 0] - a[:, 0]*b[:, 2],
+                     a[:, 0]*b[:, 1] - a[:, 1]*b[:, 0]], axis=1)
+
+def _vdot(a, b):
+    return np.sum(a*b, axis=1)
+
+def _vnorm(a):
+    return np.sqrt(np.sum(a**2, axis=1))
+
+def _distance_values(xyz, idx):
+    return np.sqrt(np.sum((xyz[idx[:, 0]] - xyz[idx[:, 1]])**2, axis=1))
+
+def _angle_values(xyz, idx):
+    vector1 = xyz[idx[:, 0]] - xyz[idx[:, 1]]
+    vector2 = xyz[idx[:, 2]] - xyz[idx[:, 1]]
+    cosine = _vdot(vector1, vector2) / (_vnorm(vector1) * _vnorm(vector2))
+    if np.any((cosine >= 1.0) & ((np.abs(cosine) - 1.0) > 1e-6)):
+        raise RuntimeError('Encountered invalid value in angle')
+    out = np.arccos(np.clip(cosine, -1.0, 1.0))
+    out[cosine <= -1.0] = np.pi
+    out[cosine >= 1.0] = 0.0
+    return out
+
+def _dihedral_values(xyz, idx):
+    """ Shared by Dihedral and OutOfPlane, whose value() methods are identical. """
+    vec1 = xyz[idx[:, 1]] - xyz[idx[:, 0]]
+    vec2 = xyz[idx[:, 2]] - xyz[idx[:, 1]]
+    vec3 = xyz[idx[:, 3]] - xyz[idx[:, 2]]
+    cross1 = _vcross(vec2, vec3)
+    cross2 = _vcross(vec1, vec2)
+    arg1 = np.sum(vec1*cross1, axis=1) * np.sqrt(np.sum(vec2**2, axis=1))
+    arg2 = np.sum(cross1*cross2, axis=1)
+    return np.arctan2(arg1, arg2)
+
+def _distance_derivatives(xyz, idx, rows, out):
+    d = xyz[idx[:, 0]] - xyz[idx[:, 1]]
+    u = d / _vnorm(d)[:, None]
+    out[rows, idx[:, 0], :] = u
+    out[rows, idx[:, 1], :] = -u
+
+def _angle_derivatives(xyz, idx, rows, out):
+    """ Returns the positions (into rows/idx) of parallel cases that need the object method. """
+    m, o, n = idx[:, 0], idx[:, 1], idx[:, 2]
+    u_prime = xyz[m] - xyz[o]
+    v_prime = xyz[n] - xyz[o]
+    u_norm = _vnorm(u_prime)
+    v_norm = _vnorm(v_prime)
+    u = u_prime / u_norm[:, None]
+    v = v_prime / v_norm[:, None]
+    parallel = (_vnorm(u + v) < 1e-10) | (_vnorm(u - v) < 1e-10)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        w_prime = _vcross(u, v)
+        w = w_prime / _vnorm(w_prime)[:, None]
+        term1 = _vcross(u, w) / u_norm[:, None]
+        term2 = _vcross(w, v) / v_norm[:, None]
+    ok = ~parallel
+    out[rows[ok], m[ok], :] = term1[ok]
+    out[rows[ok], n[ok], :] = term2[ok]
+    out[rows[ok], o[ok], :] = -(term1[ok] + term2[ok])
+    return np.where(parallel)[0]
+
+def _dihedral_derivatives(xyz, idx, rows, out):
+    """ Shared by Dihedral and OutOfPlane, whose derivative() methods are identical. """
+    m, o, p, n = idx[:, 0], idx[:, 1], idx[:, 2], idx[:, 3]
+    u_prime = xyz[m] - xyz[o]
+    w_prime = xyz[p] - xyz[o]
+    v_prime = xyz[n] - xyz[p]
+    u_norm = _vnorm(u_prime)
+    w_norm = _vnorm(w_prime)
+    v_norm = _vnorm(v_prime)
+    u = u_prime / u_norm[:, None]
+    w = w_prime / w_norm[:, None]
+    v = v_prime / v_norm[:, None]
+    uw = _vdot(u, w)
+    vw = _vdot(v, w)
+    cuw = _vcross(u, w)
+    cvw = _vcross(v, w)
+    su = 1 - uw**2
+    sv = 1 - vw**2
+    small_u = su < 1e-6
+    small_v = sv < 1e-6
+    su = np.where(small_u, 1.0, su)
+    sv = np.where(small_v, 1.0, sv)
+    term1 = cuw / (u_norm * su)[:, None]
+    term3 = cuw * (uw / (w_norm * su))[:, None]
+    term2 = cvw / (v_norm * sv)[:, None]
+    term4 = cvw * (vw / (w_norm * sv))[:, None]
+    term1[small_u] = 0.0
+    term3[small_u] = 0.0
+    term2[small_v] = 0.0
+    term4[small_v] = 0.0
+    out[rows, m, :] = term1
+    out[rows, n, :] = -term2
+    out[rows, o, :] = -term1 + term3 - term4
+    out[rows, p, :] = term2 - term3 + term4
+
+def _wrap_periodic(diff):
+    """ Same 2*pi correction as PrimitiveCoordinate.calcDiff for periodic coordinates. """
+    plus = diff + 2*np.pi
+    minus = diff - 2*np.pi
+    diff = np.where(np.abs(diff) > np.abs(plus), plus, diff)
+    return np.where(np.abs(diff) > np.abs(minus), minus, diff)
+
+class _PrimitivePlan(object):
+    """
+    Index arrays grouping a list of primitive internal coordinates by type,
+    for vectorized evaluation. Primitives of any other type (Cartesians,
+    translations, rotations, linear angles, ...) are listed in self.other and
+    evaluated by their own methods, in their original order.
+    """
+    def __init__(self, Internals):
+        self.key = tuple(map(id, Internals))
+        groups = {Distance: [], Angle: [], Dihedral: [], OutOfPlane: []}
+        self.other = []
+        for i, ic in enumerate(Internals):
+            t = type(ic)
+            if t is Distance:
+                groups[t].append((i, (ic.a, ic.b)))
+            elif t is Angle:
+                groups[t].append((i, (ic.a, ic.b, ic.c)))
+            elif t in (Dihedral, OutOfPlane):
+                groups[Dihedral].append((i, (ic.a, ic.b, ic.c, ic.d)))
+            else:
+                self.other.append(i)
+        def arrays(items, width):
+            rows = np.array([r for r, _ in items], dtype=int)
+            idx = np.array([a for _, a in items], dtype=int).reshape(-1, width)
+            return rows, idx
+        self.dist = arrays(groups[Distance], 2)
+        self.ang = arrays(groups[Angle], 3)
+        self.dih = arrays(groups[Dihedral], 4)
+
+    def values(self, xyz, out):
+        for (rows, idx), func in ((self.dist, _distance_values), (self.ang, _angle_values), (self.dih, _dihedral_values)):
+            if len(rows):
+                out[rows] = func(xyz, idx)
+
+    def diffs(self, xyz1, xyz2, out):
+        if len(self.dist[0]):
+            out[self.dist[0]] = _distance_values(xyz1, self.dist[1]) - _distance_values(xyz2, self.dist[1])
+        if len(self.ang[0]):
+            out[self.ang[0]] = _angle_values(xyz1, self.ang[1]) - _angle_values(xyz2, self.ang[1])
+        if len(self.dih[0]):
+            out[self.dih[0]] = _wrap_periodic(_dihedral_values(xyz1, self.dih[1]) - _dihedral_values(xyz2, self.dih[1]))
+
 class InternalCoordinates(object):
     def __init__(self):
         self.stored_wilsonB = OrderedDict()
@@ -1844,10 +2003,8 @@ class InternalCoordinates(object):
             ans = self.stored_wilsonB[xhash]
             # logger.info("Using cached B-matrix : %i from end\n" % (len(self.stored_wilsonB) - list(self.stored_wilsonB.keys()).index(xhash)))
             return ans
-        WilsonB = []
         Der = self.derivatives(xyz)
-        for i in range(Der.shape[0]):
-            WilsonB.append(Der[i].flatten())
+        WilsonB = Der.reshape(Der.shape[0], -1)
         self.stored_wilsonB[xhash] = np.array(WilsonB)
         self.trimCache()
         if len(self.stored_wilsonB) > 1000 and not CacheWarning:
@@ -1986,6 +2143,37 @@ class InternalCoordinates(object):
             logger.warning("\x1b[91mWarning: more than 10000 G-inverses stored, memory leaks likely\x1b[0m\n")
             CacheWarning = True
 
+        return Inv
+
+    def GInverse_EIGH(self, xyz):
+        """
+        Pseudo-inverse of the G matrix by symmetric eigendecomposition.
+
+        G = B.B^T is symmetric positive semidefinite, so its singular values are
+        the absolute values of its eigenvalues and this gives the same matrix as
+        GInverse_SVD (same 1e-6 cutoff), at about a third of the cost.
+        Falls back to GInverse_SVD if the eigendecomposition fails.
+        """
+        xyz = xyz.reshape(-1,3)
+        global CacheWarning
+        xhash = hash(xyz.tobytes())
+        if xhash in self.stored_Ginverse:
+            Inv = self.stored_Ginverse[xhash]
+        else:
+            G = self.GMatrix(xyz)
+            try:
+                S, V = np.linalg.eigh(G)
+            except np.linalg.LinAlgError:
+                return self.GInverse_SVD(xyz)
+            Sinv = np.zeros_like(S)
+            large = np.abs(S) > 1e-6
+            Sinv[large] = 1.0 / S[large]
+            Inv = np.dot(V * Sinv, V.T)
+        self.stored_Ginverse[xhash] = Inv
+        self.trimCache()
+        if len(self.stored_Ginverse) > 10000 and not CacheWarning:
+            logger.warning("\x1b[91mWarning: more than 10000 G-inverses stored, memory leaks likely\x1b[0m\n")
+            CacheWarning = True
         return Inv
 
     def GInverse_EIG(self, xyz): # pragma: no cover
@@ -2782,7 +2970,24 @@ class PrimitiveInternalCoordinates(InternalCoordinates):
                     return True
         return False
 
+    def _plan(self):
+        """ Vectorization plan for the current list of primitives (rebuilt whenever the list changes). """
+        plan = getattr(self, '_vplan', None)
+        if plan is None or plan.key != tuple(map(id, self.Internals)):
+            plan = self._vplan = _PrimitivePlan(self.Internals)
+        return plan
+
     def calculate(self, xyz):
+        if not VECTORIZE_PRIMITIVES:
+            return self._calculate_loop(xyz)
+        plan = self._plan()
+        answer = np.empty(len(self.Internals))
+        plan.values(xyz.reshape(-1, 3), answer)
+        for i in plan.other:
+            answer[i] = self.Internals[i].value(xyz)
+        return answer
+
+    def _calculate_loop(self, xyz):
         answer = []
         for Internal in self.Internals:
             answer.append(Internal.value(xyz))
@@ -2804,14 +3009,35 @@ class PrimitiveInternalCoordinates(InternalCoordinates):
             logger.info("Linear Angles: " + " ".join(["% .4f" % i for i in linAngs]) + "\n")
 
     def derivatives(self, xyz):
+        if not VECTORIZE_PRIMITIVES:
+            return self._derivatives_loop(xyz)
         self.calculate(xyz)
-        answer = []
-        for Internal in self.Internals:
-            answer.append(Internal.derivative(xyz))
+        plan = self._plan()
+        xyz3 = xyz.reshape(-1, 3)
         # This array has dimensions:
         # 1) Number of internal coordinates
         # 2) Number of atoms
         # 3) 3
+        answer = np.zeros((len(self.Internals), xyz3.shape[0], 3))
+        rows, idx = plan.dist
+        if len(rows):
+            _distance_derivatives(xyz3, idx, rows, answer)
+        rows, idx = plan.ang
+        if len(rows):
+            for k in _angle_derivatives(xyz3, idx, rows, answer):
+                answer[rows[k]] = self.Internals[rows[k]].derivative(xyz)
+        rows, idx = plan.dih
+        if len(rows):
+            _dihedral_derivatives(xyz3, idx, rows, answer)
+        for i in plan.other:
+            answer[i] = self.Internals[i].derivative(xyz)
+        return answer
+
+    def _derivatives_loop(self, xyz):
+        self.calculate(xyz)
+        answer = []
+        for Internal in self.Internals:
+            answer.append(Internal.derivative(xyz))
         return np.array(answer)
 
     def second_derivatives(self, xyz):
@@ -2829,13 +3055,23 @@ class PrimitiveInternalCoordinates(InternalCoordinates):
     
     def calcDiff(self, xyz1, xyz2):
         """ Calculate difference in internal coordinates (coord1-coord2), accounting for changes in 2*pi of angles. """
+        if not VECTORIZE_PRIMITIVES:
+            return self._calcDiff_loop(xyz1, xyz2)
+        plan = self._plan()
+        answer = np.empty(len(self.Internals))
+        plan.diffs(xyz1.reshape(-1, 3), xyz2.reshape(-1, 3), answer)
+        for i in plan.other:
+            answer[i] = self.Internals[i].calcDiff(xyz1, xyz2)
+        return answer
+
+    def _calcDiff_loop(self, xyz1, xyz2):
         answer = []
         for Internal in self.Internals:
             answer.append(Internal.calcDiff(xyz1, xyz2))
         return np.array(answer)
     
     def GInverse(self, xyz):
-        return self.GInverse_SVD(xyz)
+        return self.GInverse_EIGH(xyz)
 
     def add(self, dof):
         if dof not in self.Internals:
@@ -3776,7 +4012,7 @@ class DelocalizedInternalCoordinates(InternalCoordinates):
         return np.tensordot(self.Vecs, PrimDers, axes=(0, 0))
 
     def GInverse(self, xyz):
-        return self.GInverse_SVD(xyz)
+        return self.GInverse_EIGH(xyz)
 
     def repr_diff(self, other):
         if hasattr(other, 'Prims'):
