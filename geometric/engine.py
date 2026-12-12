@@ -45,6 +45,7 @@ import os
 import json
 
 from .molecule import Molecule, format_xyz_coord
+from . import blas_threads
 from .nifty import bak, au2ev, eqcgmx, fqcgmx, bohr2ang, logger, getWorkQueue, queue_up_src_dest, rootdir, copy_tree_over
 from .errors import EngineError, CheckCoordError, Psi4EngineError, QChemEngineError, TeraChemEngineError, \
     ConicalIntersectionEngineError, OpenMMEngineError, GromacsEngineError, MolproEngineError, \
@@ -254,7 +255,9 @@ class Engine(object):
                 if copydir:
                     self.copy_scratch(copydir, dirname)
                 elif not os.path.exists(dirname): os.makedirs(dirname)
-                result = self.calc_new(coords, dirname)
+                # The engine computes with the caller's BLAS thread counts (see blas_threads.py)
+                with blas_threads.restored():
+                    result = self.calc_new(coords, dirname)
             self.stored_calcs[coord_hash] = {'coords':coords, 'result':result}
         return result
 

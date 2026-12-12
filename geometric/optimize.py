@@ -52,6 +52,7 @@ from .ic_tools import check_internal_grad, check_internal_hess, write_displaceme
 from .normal_modes import calc_cartesian_hessian, frequency_analysis
 from .step import brent_wiki, Froot, calc_drms_dmax, get_cartesian_norm, get_delta_prime, trust_step, force_positive_definite, update_hessian, _symmetric_eigh_cached
 from .prepare import get_molecule_engine, parse_constraints
+from . import blas_threads
 from .params import OptParams, parse_optimizer_args
 from .nifty import row, col, flat, bohr2ang, ang2bohr, logger, bak, createWorkQueue, destroyWorkQueue, printcool_dictionary
 from .errors import InputError, HessianExit, EngineError, IRCError, GeomOptNotConvergedError, GeomOptStructureError, LinearTorsionError
@@ -1062,6 +1063,9 @@ class Optimizer(object):
     def UpdateHessian(self):
         self.H = update_hessian(self.IC, self.H, [self.X, self.Xprev], [self.gradx, self.Gxprev], self.params, trust_limit=False, max_updates=1)
         
+    # The optimizer's own linear algebra runs on one BLAS thread except for the large
+    # kernels; the engine gets the caller's thread counts back (see blas_threads.py).
+    @blas_threads.serial()
     def optimizeGeometry(self):
         """
         High-level optimization loop.
@@ -1156,6 +1160,8 @@ def Optimize(coords, molecule, IC, engine, dirname, params, print_info=True):
     optimizer = Optimizer(coords, molecule, IC, engine, dirname, params, print_info)
     return optimizer.optimizeGeometry()
 
+# As in Optimizer.optimizeGeometry(); this scope also covers building the coordinate system.
+@blas_threads.serial()
 def run_optimizer(**kwargs):
     """
     Run geometry optimization, constrained optimization, or

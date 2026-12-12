@@ -35,6 +35,7 @@ from __future__ import division
 import numpy as np
 from numpy.linalg import multi_dot
 
+from . import blas_threads
 from .nifty import row, col, flat, invert_svd, bohr2ang, ang2bohr, logger, pvec1d, pmat2d
 from .rotate import get_rot, sorted_eigh
 
@@ -436,7 +437,7 @@ def _symmetric_eigh_cached(IC, H):
     scale = max(np.max(np.abs(H)), 1.0)
     if not np.allclose(H, H.T, rtol=0.0, atol=1e-12*scale):
         return None
-    eig = np.linalg.eigh(H)
+    eig = blas_threads.eigh(H)
     IC._trm_eigh_cache = (key, eig)
     return eig
 

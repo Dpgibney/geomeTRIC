@@ -42,6 +42,7 @@ import networkx as nx
 import numpy as np
 from numpy.linalg import multi_dot
 
+from geometric import blas_threads
 from geometric.molecule import Molecule, PeriodicTable, Elements, Radii
 from geometric.nifty import click, commadash, ang2bohr, bohr2ang, logger, pvec1d, pmat2d
 from geometric.rotate import get_expmap, get_expmap_der, calc_rot_vec_diff, get_quat, build_F, sorted_eigh
@@ -2180,15 +2181,28 @@ class InternalCoordinates(object):
         if xhash in self.stored_Ginverse:
             Inv = self.stored_Ginverse[xhash]
         else:
-            G = self.GMatrix(xyz)
+            nthreads = blas_threads.kernel_threads(len(self.Internals))
+            if nthreads > 1:
+                # As in GInverse_CHOL: everything in SciPy's BLAS, on several threads
+                from scipy.linalg import blas
+                Bmat = self.wilsonB(xyz)
+                with blas_threads.threads(nthreads):
+                    G = blas.dsyrk(1.0, Bmat.T, trans=1, lower=1)
+            else:
+                G = self.GMatrix(xyz)
             try:
-                S, V = np.linalg.eigh(G)
+                # only the lower triangle of G is read
+                S, V = blas_threads.eigh(G)
             except np.linalg.LinAlgError:
                 return self.GInverse_SVD(xyz)
             Sinv = np.zeros_like(S)
             large = np.abs(S) > 1e-6
             Sinv[large] = 1.0 / S[large]
-            Inv = np.dot(V * Sinv, V.T)
+            if nthreads > 1:
+                with blas_threads.threads(nthreads):
+                    Inv = blas.dgemm(1.0, V * Sinv, V, trans_b=1)
+            else:
+                Inv = np.dot(V * Sinv, V.T)
         self.stored_Ginverse[xhash] = Inv
         self.trimCache()
         if len(self.stored_Ginverse) > 10000 and not CacheWarning:
@@ -2211,16 +2225,28 @@ class InternalCoordinates(object):
         xhash = hash(xyz.tobytes())
         if xhash in self.stored_Ginverse:
             return self.stored_Ginverse[xhash]
-        G = self.GMatrix(xyz)
         Inv = None
-        c, info = lapack.dpotrf(G, lower=1)
-        if info == 0:
-            inv, info = lapack.dpotri(c, lower=1)
+        nthreads = blas_threads.kernel_threads(len(self.Internals))
+        if nthreads > 1:
+            # Large enough to gain from threads: form the lower triangle of G = B.B^T, factorize
+            # and invert it in place, all in SciPy's BLAS so that a single thread pool is at work.
+            from scipy.linalg import blas
+            Bmat = self.wilsonB(xyz)
+            with blas_threads.threads(nthreads):
+                G = blas.dsyrk(1.0, Bmat.T, trans=1, lower=1)
+                c, info = lapack.dpotrf(G, lower=1, overwrite_a=1)
+                if info == 0:
+                    inv, info = lapack.dpotri(c, lower=1, overwrite_c=1)
+        else:
+            G = self.GMatrix(xyz)
+            c, info = lapack.dpotrf(G, lower=1)
             if info == 0:
-                # potrf(clean=1) zeroed the strict upper triangle and potri leaves it alone
-                inv = inv + np.tril(inv, -1).T
-                if np.all(np.isfinite(inv)) and 1.0 / np.max(np.sum(np.abs(inv), axis=0)) > 1e-6:
-                    Inv = inv
+                inv, info = lapack.dpotri(c, lower=1)
+        if info == 0:
+            # potrf(clean=1) zeroed the strict upper triangle and potri leaves it alone
+            inv = inv + np.tril(inv, -1).T
+            if np.all(np.isfinite(inv)) and 1.0 / np.max(np.sum(np.abs(inv), axis=0)) > 1e-6:
+                Inv = inv
         if Inv is None:
             return self.GInverse_EIGH(xyz)
         self.stored_Ginverse[xhash] = Inv
