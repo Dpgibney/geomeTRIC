@@ -375,7 +375,10 @@ def update_hessian(IC, H0, xyz_seq, gradx_seq, params, trust_limit=False, max_up
             
     # Return the guess Hessian if performing energy minimization and eigenvalues become negative.
     if not params.transition and not params.irc:
-        Eig = sorted_eigh(H, asc=True)[0]
+        # Only the eigenvalues are needed here; the decomposition is kept for the step that
+        # follows with this Hessian, which would otherwise repeat it.
+        eig = _symmetric_eigh_cached(IC, H)
+        Eig = eig[0] if eig is not None else sorted_eigh(H, asc=True)[0]
         if np.min(Eig) <= params.epsilon and params.reset:
             logger.info("Eigenvalues below %.4e (%.4e) - returning guess\n" % (params.epsilon, np.min(Eig)))
             H = IC.guess_hessian(xyz_seq[-1])
