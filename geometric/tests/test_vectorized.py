@@ -11,7 +11,7 @@ import pytest
 
 import geometric
 from geometric import internal
-from geometric.step import get_delta_prime_trm
+from geometric.step import get_delta_prime_trm, _symmetric_eigh_cached
 from . import addons
 
 datad = addons.datad
@@ -139,3 +139,25 @@ def test_trm_step_matches_svd(name):
         np.testing.assert_allclose(new[0], ref[0], rtol=1e-8, atol=1e-12)
         assert abs(new[1] - ref[1]) <= 1e-8 * max(1.0, abs(ref[1]))
         assert abs(new[2] - ref[2]) <= 1e-8 * max(1.0, abs(ref[2]))
+
+
+def test_eigh_cache_follows_hessian_contents():
+    """ The cached eigendecomposition is reused for an equal Hessian and redone for a changed one. """
+    M, x0 = _molecule('water5.xyz')
+    IC = internal.DelocalizedInternalCoordinates(M, build=True, connect=False, addcart=False)
+    H = IC.guess_hessian(x0)
+    first = _symmetric_eigh_cached(IC, H)
+    assert _symmetric_eigh_cached(IC, H) is first
+    assert _symmetric_eigh_cached(IC, H.copy()) is first        # equal contents in another array
+    H[0, 0] += 0.1                                              # the same array, changed in place
+    second = _symmetric_eigh_cached(IC, H)
+    assert second is not first
+    np.testing.assert_allclose(second[0], np.linalg.eigvalsh(H), rtol=0, atol=1e-12)
+    H[0, 1] += 0.1                                              # not symmetric: no decomposition
+    assert _symmetric_eigh_cached(IC, H) is None
+    assert _symmetric_eigh_cached(IC, H.copy()) is None
+    H[1, 0] += 0.1                                              # symmetric again
+    third = _symmetric_eigh_cached(IC, H)
+    np.testing.assert_allclose(third[0], np.linalg.eigvalsh(H), rtol=0, atol=1e-12)
+    smaller = _symmetric_eigh_cached(IC, H[:-1, :-1].copy())    # another shape
+    assert smaller[0].shape == (H.shape[0] - 1,)

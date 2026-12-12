@@ -432,16 +432,20 @@ def _symmetric_eigh_cached(IC, H):
     with the same Hessian (as in trust_step) decompose it only once.
     Returns None if H is not symmetric, in which case the caller falls back
     to its general code path.
+
+    The cache holds a copy of H and compares the argument with it element by
+    element, so a Hessian that was changed in place is decomposed again. The
+    answer for a non-symmetric H is kept in the same way.
     """
-    key = (H.shape, hash(H.tobytes()))
     cached = getattr(IC, '_trm_eigh_cache', None)
-    if cached is not None and cached[0] == key:
+    if cached is not None and np.array_equal(cached[0], H):
         return cached[1]
     scale = max(np.max(np.abs(H)), 1.0)
-    if not np.allclose(H, H.T, rtol=0.0, atol=1e-12*scale):
-        return None
-    eig = blas_threads.eigh(H)
-    IC._trm_eigh_cache = (key, eig)
+    if np.allclose(H, H.T, rtol=0.0, atol=1e-12*scale):
+        eig = blas_threads.eigh(H)
+    else:
+        eig = None
+    IC._trm_eigh_cache = (H.copy(), eig)
     return eig
 
 def get_delta_prime_trm(v, X, G, H, IC, verbose=0):
