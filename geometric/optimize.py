@@ -97,6 +97,8 @@ class Optimizer(object):
         self.progress.qm_energies = []
         self.progress.qm_grads = []
         self.progress.comms = []
+        # The frames that writeProgress() has put into each trajectory file, and the size it left the file with
+        self._progress_files = {}
         self.viz_rotations = False
         # Cartesian coordinates
         self.X = self.coords.copy()
@@ -855,6 +857,37 @@ class Optimizer(object):
         return False, step_state
 
 
+    def writeProgress(self, fnm, ftype=None):
+        """
+        Bring a trajectory file up to date with self.progress.
+
+        The first call writes the whole trajectory, and later calls append the
+        frames that were added since, so that the time spent writing does not
+        grow with the square of the number of steps. The file still holds
+        exactly the frames of self.progress. The optimizer only ever appends
+        frames to the trajectory (except in an IRC, which drops and reverses
+        frames), and the whole file is written again whenever that cannot be
+        relied on: when the frames written before are no longer, one for one,
+        the first frames of the trajectory, or when the file is missing, is a
+        link, or does not have the size that the last call left it with.
+
+        Parameters
+        ----------
+        fnm : str
+            Name of the trajectory file
+        ftype : str, optional
+            File type, by default taken from the extension of fnm
+        """
+        frames = self.progress.xyzs
+        written, size = self._progress_files.get(fnm, ([], -1))
+        if (written and len(written) <= len(frames) and all(a is b for a, b in zip(written, frames))
+                and os.path.isfile(fnm) and not os.path.islink(fnm) and os.path.getsize(fnm) == size):
+            if len(written) < len(frames):
+                self.progress.write(fnm, ftype=ftype, selection=range(len(written), len(frames)), append=True)
+        else:
+            self.progress.write(fnm, ftype=ftype)
+        self._progress_files[fnm] = (list(frames), os.path.getsize(fnm) if os.path.isfile(fnm) else -1)
+
     def evaluateStep(self):
         ### At this point, the state should be NEEDS_EVALUATION
         assert self.state == OPT_STATE.NEEDS_EVALUATION
@@ -862,10 +895,10 @@ class Optimizer(object):
         params = self.params
         # Write current optimization trajectory to file
         if self.params.xyzout is not None: 
-            self.progress.write(self.params.xyzout)
+            self.writeProgress(self.params.xyzout)
             if self.viz_rotations:
                 self.progress_with_r.write(os.path.splitext(self.params.xyzout)[0]+"_with_r.xyz")
-        if self.params.qdata is not None: self.progress.write(self.params.qdata, ftype='qdata')
+        if self.params.qdata is not None: self.writeProgress(self.params.qdata, ftype='qdata')
         # Project out the degrees of freedom that are constrained
         rms_gradient, max_gradient = self.calcGradNorm()
         rms_displacement, max_displacement = calc_drms_dmax(self.X, self.Xprev)
