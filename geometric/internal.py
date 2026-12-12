@@ -2215,9 +2215,11 @@ class InternalCoordinates(object):
         Inverse of the G matrix by Cholesky factorization (LAPACK potrf/potri).
 
         This equals the pseudo-inverse of GInverse_SVD whenever every eigenvalue of
-        G exceeds that method's 1e-6 cutoff. For symmetric G every eigenvalue is at
-        least 1/||G^-1||_1, so the result is accepted only if that bound clears the
-        cutoff; otherwise (or if G is not positive definite) GInverse_EIGH is used.
+        G exceeds that method's 1e-6 cutoff. For symmetric positive definite G every
+        eigenvalue is at least 1/||G^-1|| in the 1-norm and in the Frobenius norm
+        (both bound the spectral norm from above), so the result is accepted only if
+        the better of those two bounds clears the cutoff; otherwise (or if G is not
+        positive definite) GInverse_EIGH is used.
         """
         from scipy.linalg import lapack
         xyz = xyz.reshape(-1,3)
@@ -2245,8 +2247,12 @@ class InternalCoordinates(object):
         if info == 0:
             # potrf(clean=1) zeroed the strict upper triangle and potri leaves it alone
             inv = inv + np.tril(inv, -1).T
-            if np.all(np.isfinite(inv)) and 1.0 / np.max(np.sum(np.abs(inv), axis=0)) > 1e-6:
-                Inv = inv
+            if np.all(np.isfinite(inv)):
+                # The Frobenius norm is the tighter bound when few eigenvalues are small,
+                # which is the case that matters here.
+                norm = min(np.max(np.sum(np.abs(inv), axis=0)), np.linalg.norm(inv))
+                if 1.0 / norm > 1e-6:
+                    Inv = inv
         if Inv is None:
             return self.GInverse_EIGH(xyz)
         self.stored_Ginverse[xhash] = Inv
